@@ -1,0 +1,166 @@
+version: 2.1
+parameters:
+  scenario:
+    type: string
+    default: success
+commands:
+  main-branch-protection:
+    description: "Lock or unlock GitHub main branch protection via the GitHub API. Used to temporarily disable branch protection for automated releases.\nRequired environment variables:\n  - GITHUB_TOKEN or GH_TOKEN: GitHub personal access token with repo permissions\n  - CIRCLE_PROJECT_REPONAME: (automatic) Repository name from CircleCI\n\nRequired GitHub token permissions:\n  - repo (Full control of private repositories)\n  - admin:org (if using organization-level branch protection)\n\nExample usage:\n  steps:\n    - main-branch-protection:\n        action: unlock\n        owner: loadsmart\n    - run:\n        name: Push release\n        command: git push origin main\n    - main-branch-protection:\n        action: lock\n        owner: loadsmart\n\nExample usage, lock while a release runs and always unlock afterwards:\n  steps:\n    - main-branch-protection:\n        action: lock\n        owner: loadsmart\n        unlock_on_job_end: true  # also on cancel and timeout\n    - run: ./release.sh\n\
+      \    - main-branch-protection:\n        action: unlock\n        owner: loadsmart\n        when: always  # unlock before the steps that follow, on success and on failure\n"
+    parameters:
+      action:
+        default: unlock
+        description: Action to perform in GitHub branch protection
+        enum:
+        - lock
+        - unlock
+        type: enum
+      owner:
+        default: loadsmart
+        description: The owner of the repository
+        type: string
+      unlock_on_job_end:
+        default: false
+        description: 'Only for action lock. Registers a teardown that unlocks the branch when the job ends, also when the job fails, is cancelled or reaches its timeout. `when: always` steps do not run in the last two cases, teardown does. The teardown does nothing when the branch was already unlocked by an unlock step of the same job, so keep that step: it is the one that unlocks before the steps that follow it (a Slack message, for example) on success and on failure.
+
+          '
+        type: boolean
+      when:
+        default: on_success
+        description: 'When the steps run. Use always to unlock after a failed step: the repository must already be checked out then, because checkout cannot run after a failure and is skipped.
+
+          '
+        enum:
+        - on_success
+        - always
+        - on_fail
+        type: enum
+    steps:
+    - unless:
+        condition:
+          equal:
+          - always
+          - << parameters.when >>
+        steps:
+        - checkout
+    - run:
+        command: 'sudo apt-get update
+
+          sudo apt-get install -y jq git curl
+
+          '
+        name: Install dependencies
+        when: << parameters.when >>
+    - run:
+        command: "if [ -z \"$GH_TOKEN\" ]; then\n  if [ -z \"$GITHUB_TOKEN\" ]; then\n    echo \"Please set the GH_TOKEN or GITHUB_TOKEN environment variable.\"\n    exit 1\n  fi\nfi\n"
+        name: Check environment variables
+        when: << parameters.when >>
+    - when:
+        condition:
+          and:
+          - equal:
+            - lock
+            - << parameters.action >>
+          - << parameters.unlock_on_job_end >>
+        steps:
+        - run:
+            command: "#!/usr/bin/env bash\n# Locks or unlocks the default branch through the GitHub branch protection API.\n#\n# Environment:\n#   BP_ACTION          lock | unlock\n#   BP_OWNER           owner of the repository\n#   BP_ONLY_IF_LOCKED  \"true\": do nothing unless this job locked the branch and did not unlock it\n#                      yet. Used by the teardown, which also runs after a successful unlock.\n#   BP_STATE_FILE      marker kept while this job holds the lock (default /tmp/main-branch-protection.locked)\nset -euo pipefail\n\nACTION=\"${BP_ACTION:?BP_ACTION is required (lock or unlock)}\"\nOWNER=\"${BP_OWNER:?BP_OWNER is required}\"\nSTATE_FILE=\"${BP_STATE_FILE:-/tmp/main-branch-protection.locked}\"\nTOKEN=\"${GITHUB_TOKEN:-${GH_TOKEN:-}}\"\n\ncase \"$ACTION\" in\n  lock) LOCK=true ;;\n  unlock) LOCK=false ;;\n  *) echo \"Unknown action '$ACTION', expected lock or unlock.\" >&2; exit 1 ;;\nesac\n\nif [ \"${BP_ONLY_IF_LOCKED:-false}\" = \"true\" ] && [ ! -f \"$STATE_FILE\"\
+              \ ]; then\n  echo \"This job does not hold the branch lock, nothing to unlock.\"\n  exit 0\nfi\n\nif [ -z \"$TOKEN\" ]; then\n  echo \"Please set the GH_TOKEN or GITHUB_TOKEN environment variable.\" >&2\n  exit 1\nfi\n\nWORKDIR=\"$(mktemp -d)\"\ntrap 'rm -rf \"$WORKDIR\"' EXIT\n\n# Calls the API and fails on any non-2xx status, printing the response body (the GitHub error message).\n# Same effect as curl --fail, which would hide the body, and works with old curl versions.\napi() {\n  local method=\"$1\" url=\"$2\" out=\"$3\" status\n  shift 3\n  status=$(curl -sS -L -X \"$method\" -o \"$out\" -w '%{http_code}' \\\n    -H \"Accept: application/vnd.github+json\" \\\n    -H \"Authorization: Bearer $TOKEN\" \\\n    -H \"X-GitHub-Api-Version: 2022-11-28\" \\\n    \"$@\" \"$url\")\n  if [ \"$status\" -lt 200 ] || [ \"$status\" -ge 300 ]; then\n    echo \"GitHub API $method $url returned HTTP $status:\" >&2\n    cat \"$out\" >&2\n    echo >&2\n    return 1\n  fi\n}\n\nMAIN_BRANCH_NAME=$(git\
+              \ symbolic-ref --short refs/remotes/origin/HEAD | sed 's|^origin/||')\nURL=\"https://api.github.com/repos/${BP_OWNER}/${CIRCLE_PROJECT_REPONAME}/branches/${MAIN_BRANCH_NAME}/protection\"\n\napi GET \"$URL\" \"$WORKDIR/current.json\"\n\n# GET and PUT use different shapes. Turn the GET response into a valid PUT payload, keeping every setting:\n#  - {\"enabled\": bool, \"url\": ...} objects become plain booleans\n#  - lock_branch is a boolean\n#  - required_status_checks.contexts is deprecated and conflicts with checks\n#  - required_status_checks, required_pull_request_reviews and restrictions must be present (null when unset)\n#  - users, teams and apps are objects in GET and plain logins/slugs in PUT\njq --argjson lock \"$LOCK\" '\n  def actors:\n    if type == \"object\" then\n      (if has(\"users\") then .users |= map(if type == \"object\" then .login else . end) else . end)\n      | (if has(\"teams\") then .teams |= map(if type == \"object\" then .slug else . end) else\
+              \ . end)\n      | (if has(\"apps\") then .apps |= map(if type == \"object\" then .slug else . end) else . end)\n    else . end;\n\n  walk(if type == \"object\" and (.enabled | type) == \"boolean\" then .enabled else . end)\n  | .lock_branch = $lock\n  | del(.required_status_checks.contexts)\n  | reduce (\"required_status_checks\", \"required_pull_request_reviews\", \"restrictions\") as $key\n      (.; if has($key) then . else .[$key] = null end)\n  | .restrictions |= actors\n  | if (.required_pull_request_reviews | type) == \"object\" then\n      .required_pull_request_reviews |= (\n        (if has(\"dismissal_restrictions\") then .dismissal_restrictions |= actors else . end)\n        | (if has(\"bypass_pull_request_allowances\") then .bypass_pull_request_allowances |= actors else . end)\n      )\n    else . end\n' \"$WORKDIR/current.json\" > \"$WORKDIR/updated.json\"\n\nif [ \"$ACTION\" = \"lock\" ]; then\n  # Written before the PUT: a job cancelled while the request is in\
+              \ flight may still have locked the branch.\n  touch \"$STATE_FILE\"\nfi\n\napi PUT \"$URL\" \"$WORKDIR/response.json\" -H \"Content-Type: application/json\" -d @\"$WORKDIR/updated.json\"\n\nif [ \"$ACTION\" = \"unlock\" ]; then\n  rm -f \"$STATE_FILE\"\nfi\n\necho \"Branch ${MAIN_BRANCH_NAME} ${ACTION}ed.\"\n"
+            environment:
+              BP_ACTION: << parameters.action >>
+              BP_OWNER: << parameters.owner >>
+            name: << parameters.action >> main branch protection
+            teardown:
+            - run:
+                command: "#!/usr/bin/env bash\n# Locks or unlocks the default branch through the GitHub branch protection API.\n#\n# Environment:\n#   BP_ACTION          lock | unlock\n#   BP_OWNER           owner of the repository\n#   BP_ONLY_IF_LOCKED  \"true\": do nothing unless this job locked the branch and did not unlock it\n#                      yet. Used by the teardown, which also runs after a successful unlock.\n#   BP_STATE_FILE      marker kept while this job holds the lock (default /tmp/main-branch-protection.locked)\nset -euo pipefail\n\nACTION=\"${BP_ACTION:?BP_ACTION is required (lock or unlock)}\"\nOWNER=\"${BP_OWNER:?BP_OWNER is required}\"\nSTATE_FILE=\"${BP_STATE_FILE:-/tmp/main-branch-protection.locked}\"\nTOKEN=\"${GITHUB_TOKEN:-${GH_TOKEN:-}}\"\n\ncase \"$ACTION\" in\n  lock) LOCK=true ;;\n  unlock) LOCK=false ;;\n  *) echo \"Unknown action '$ACTION', expected lock or unlock.\" >&2; exit 1 ;;\nesac\n\nif [ \"${BP_ONLY_IF_LOCKED:-false}\" = \"true\" ] && [ ! -f \"\
+                  $STATE_FILE\" ]; then\n  echo \"This job does not hold the branch lock, nothing to unlock.\"\n  exit 0\nfi\n\nif [ -z \"$TOKEN\" ]; then\n  echo \"Please set the GH_TOKEN or GITHUB_TOKEN environment variable.\" >&2\n  exit 1\nfi\n\nWORKDIR=\"$(mktemp -d)\"\ntrap 'rm -rf \"$WORKDIR\"' EXIT\n\n# Calls the API and fails on any non-2xx status, printing the response body (the GitHub error message).\n# Same effect as curl --fail, which would hide the body, and works with old curl versions.\napi() {\n  local method=\"$1\" url=\"$2\" out=\"$3\" status\n  shift 3\n  status=$(curl -sS -L -X \"$method\" -o \"$out\" -w '%{http_code}' \\\n    -H \"Accept: application/vnd.github+json\" \\\n    -H \"Authorization: Bearer $TOKEN\" \\\n    -H \"X-GitHub-Api-Version: 2022-11-28\" \\\n    \"$@\" \"$url\")\n  if [ \"$status\" -lt 200 ] || [ \"$status\" -ge 300 ]; then\n    echo \"GitHub API $method $url returned HTTP $status:\" >&2\n    cat \"$out\" >&2\n    echo >&2\n    return 1\n  fi\n\
+                  }\n\nMAIN_BRANCH_NAME=$(git symbolic-ref --short refs/remotes/origin/HEAD | sed 's|^origin/||')\nURL=\"https://api.github.com/repos/${BP_OWNER}/${CIRCLE_PROJECT_REPONAME}/branches/${MAIN_BRANCH_NAME}/protection\"\n\napi GET \"$URL\" \"$WORKDIR/current.json\"\n\n# GET and PUT use different shapes. Turn the GET response into a valid PUT payload, keeping every setting:\n#  - {\"enabled\": bool, \"url\": ...} objects become plain booleans\n#  - lock_branch is a boolean\n#  - required_status_checks.contexts is deprecated and conflicts with checks\n#  - required_status_checks, required_pull_request_reviews and restrictions must be present (null when unset)\n#  - users, teams and apps are objects in GET and plain logins/slugs in PUT\njq --argjson lock \"$LOCK\" '\n  def actors:\n    if type == \"object\" then\n      (if has(\"users\") then .users |= map(if type == \"object\" then .login else . end) else . end)\n      | (if has(\"teams\") then .teams |= map(if type == \"object\"\
+                  \ then .slug else . end) else . end)\n      | (if has(\"apps\") then .apps |= map(if type == \"object\" then .slug else . end) else . end)\n    else . end;\n\n  walk(if type == \"object\" and (.enabled | type) == \"boolean\" then .enabled else . end)\n  | .lock_branch = $lock\n  | del(.required_status_checks.contexts)\n  | reduce (\"required_status_checks\", \"required_pull_request_reviews\", \"restrictions\") as $key\n      (.; if has($key) then . else .[$key] = null end)\n  | .restrictions |= actors\n  | if (.required_pull_request_reviews | type) == \"object\" then\n      .required_pull_request_reviews |= (\n        (if has(\"dismissal_restrictions\") then .dismissal_restrictions |= actors else . end)\n        | (if has(\"bypass_pull_request_allowances\") then .bypass_pull_request_allowances |= actors else . end)\n      )\n    else . end\n' \"$WORKDIR/current.json\" > \"$WORKDIR/updated.json\"\n\nif [ \"$ACTION\" = \"lock\" ]; then\n  # Written before the PUT: a job cancelled\
+                  \ while the request is in flight may still have locked the branch.\n  touch \"$STATE_FILE\"\nfi\n\napi PUT \"$URL\" \"$WORKDIR/response.json\" -H \"Content-Type: application/json\" -d @\"$WORKDIR/updated.json\"\n\nif [ \"$ACTION\" = \"unlock\" ]; then\n  rm -f \"$STATE_FILE\"\nfi\n\necho \"Branch ${MAIN_BRANCH_NAME} ${ACTION}ed.\"\n"
+                environment:
+                  BP_ACTION: unlock
+                  BP_ONLY_IF_LOCKED: 'true'
+                  BP_OWNER: << parameters.owner >>
+                name: Unlock main branch protection if still locked
+            when: << parameters.when >>
+    - unless:
+        condition:
+          and:
+          - equal:
+            - lock
+            - << parameters.action >>
+          - << parameters.unlock_on_job_end >>
+        steps:
+        - run:
+            command: "#!/usr/bin/env bash\n# Locks or unlocks the default branch through the GitHub branch protection API.\n#\n# Environment:\n#   BP_ACTION          lock | unlock\n#   BP_OWNER           owner of the repository\n#   BP_ONLY_IF_LOCKED  \"true\": do nothing unless this job locked the branch and did not unlock it\n#                      yet. Used by the teardown, which also runs after a successful unlock.\n#   BP_STATE_FILE      marker kept while this job holds the lock (default /tmp/main-branch-protection.locked)\nset -euo pipefail\n\nACTION=\"${BP_ACTION:?BP_ACTION is required (lock or unlock)}\"\nOWNER=\"${BP_OWNER:?BP_OWNER is required}\"\nSTATE_FILE=\"${BP_STATE_FILE:-/tmp/main-branch-protection.locked}\"\nTOKEN=\"${GITHUB_TOKEN:-${GH_TOKEN:-}}\"\n\ncase \"$ACTION\" in\n  lock) LOCK=true ;;\n  unlock) LOCK=false ;;\n  *) echo \"Unknown action '$ACTION', expected lock or unlock.\" >&2; exit 1 ;;\nesac\n\nif [ \"${BP_ONLY_IF_LOCKED:-false}\" = \"true\" ] && [ ! -f \"$STATE_FILE\"\
+              \ ]; then\n  echo \"This job does not hold the branch lock, nothing to unlock.\"\n  exit 0\nfi\n\nif [ -z \"$TOKEN\" ]; then\n  echo \"Please set the GH_TOKEN or GITHUB_TOKEN environment variable.\" >&2\n  exit 1\nfi\n\nWORKDIR=\"$(mktemp -d)\"\ntrap 'rm -rf \"$WORKDIR\"' EXIT\n\n# Calls the API and fails on any non-2xx status, printing the response body (the GitHub error message).\n# Same effect as curl --fail, which would hide the body, and works with old curl versions.\napi() {\n  local method=\"$1\" url=\"$2\" out=\"$3\" status\n  shift 3\n  status=$(curl -sS -L -X \"$method\" -o \"$out\" -w '%{http_code}' \\\n    -H \"Accept: application/vnd.github+json\" \\\n    -H \"Authorization: Bearer $TOKEN\" \\\n    -H \"X-GitHub-Api-Version: 2022-11-28\" \\\n    \"$@\" \"$url\")\n  if [ \"$status\" -lt 200 ] || [ \"$status\" -ge 300 ]; then\n    echo \"GitHub API $method $url returned HTTP $status:\" >&2\n    cat \"$out\" >&2\n    echo >&2\n    return 1\n  fi\n}\n\nMAIN_BRANCH_NAME=$(git\
+              \ symbolic-ref --short refs/remotes/origin/HEAD | sed 's|^origin/||')\nURL=\"https://api.github.com/repos/${BP_OWNER}/${CIRCLE_PROJECT_REPONAME}/branches/${MAIN_BRANCH_NAME}/protection\"\n\napi GET \"$URL\" \"$WORKDIR/current.json\"\n\n# GET and PUT use different shapes. Turn the GET response into a valid PUT payload, keeping every setting:\n#  - {\"enabled\": bool, \"url\": ...} objects become plain booleans\n#  - lock_branch is a boolean\n#  - required_status_checks.contexts is deprecated and conflicts with checks\n#  - required_status_checks, required_pull_request_reviews and restrictions must be present (null when unset)\n#  - users, teams and apps are objects in GET and plain logins/slugs in PUT\njq --argjson lock \"$LOCK\" '\n  def actors:\n    if type == \"object\" then\n      (if has(\"users\") then .users |= map(if type == \"object\" then .login else . end) else . end)\n      | (if has(\"teams\") then .teams |= map(if type == \"object\" then .slug else . end) else\
+              \ . end)\n      | (if has(\"apps\") then .apps |= map(if type == \"object\" then .slug else . end) else . end)\n    else . end;\n\n  walk(if type == \"object\" and (.enabled | type) == \"boolean\" then .enabled else . end)\n  | .lock_branch = $lock\n  | del(.required_status_checks.contexts)\n  | reduce (\"required_status_checks\", \"required_pull_request_reviews\", \"restrictions\") as $key\n      (.; if has($key) then . else .[$key] = null end)\n  | .restrictions |= actors\n  | if (.required_pull_request_reviews | type) == \"object\" then\n      .required_pull_request_reviews |= (\n        (if has(\"dismissal_restrictions\") then .dismissal_restrictions |= actors else . end)\n        | (if has(\"bypass_pull_request_allowances\") then .bypass_pull_request_allowances |= actors else . end)\n      )\n    else . end\n' \"$WORKDIR/current.json\" > \"$WORKDIR/updated.json\"\n\nif [ \"$ACTION\" = \"lock\" ]; then\n  # Written before the PUT: a job cancelled while the request is in\
+              \ flight may still have locked the branch.\n  touch \"$STATE_FILE\"\nfi\n\napi PUT \"$URL\" \"$WORKDIR/response.json\" -H \"Content-Type: application/json\" -d @\"$WORKDIR/updated.json\"\n\nif [ \"$ACTION\" = \"unlock\" ]; then\n  rm -f \"$STATE_FILE\"\nfi\n\necho \"Branch ${MAIN_BRANCH_NAME} ${ACTION}ed.\"\n"
+            environment:
+              BP_ACTION: << parameters.action >>
+              BP_OWNER: << parameters.owner >>
+            name: << parameters.action >> main branch protection
+            when: << parameters.when >>
+  stub-github:
+    steps:
+    - run:
+        name: Stub GitHub API (curl)
+        command: "cat > /tmp/curl.stub <<'EOF'\n#!/usr/bin/env bash\n# Stub of curl for the GitHub branch protection API: keeps lock_branch in /tmp/fake-lock.\nmethod=GET out=\"\" data=\"\"\nwhile [ $# -gt 0 ]; do case \"$1\" in -X) method=\"$2\"; shift 2;; -o) out=\"$2\"; shift 2;; -d) data=\"${2#@}\"; shift 2;; -w|-H) shift 2;; *) shift;; esac; done\nif [ \"$method\" = GET ]; then\n  l=$(cat /tmp/fake-lock 2>/dev/null || echo false)\n  echo \"{\\\"required_status_checks\\\":{\\\"strict\\\":true,\\\"contexts\\\":[\\\"ci\\\"],\\\"checks\\\":[{\\\"context\\\":\\\"ci\\\"}]},\\\"enforce_admins\\\":{\\\"enabled\\\":false},\\\"required_pull_request_reviews\\\":{\\\"required_approving_review_count\\\":1},\\\"restrictions\\\":null,\\\"lock_branch\\\":{\\\"enabled\\\":$l}}\" > \"$out\"\nelse\n  jq -r .lock_branch \"$data\" > /tmp/fake-lock\n  echo \"[fake github] PUT lock_branch=$(cat /tmp/fake-lock) at $(date +%T)\" >&2\n  echo '{}' > \"$out\"\nfi\nprintf 200\nEOF\nsudo install -m 755 /tmp/curl.stub\
+          \ /usr/local/bin/curl\nexport GITHUB_TOKEN=dummy\necho 'export GITHUB_TOKEN=dummy' >> \"$BASH_ENV\"\n"
+jobs:
+  release:
+    parameters:
+      mode:
+        type: string
+    docker:
+    - image: cimg/base:current
+    steps:
+    - checkout
+    - stub-github
+    - main-branch-protection:
+        action: lock
+        owner: rivajunior
+        unlock_on_job_end: true
+    - run:
+        name: Release
+        command: "case \"<< parameters.mode >>\" in\n  ok) echo release ok ;;\n  fail) echo release failing; exit 1 ;;\n  hang) echo \"release running, lock=$(cat /tmp/fake-lock)\"; sleep 7200 ;;\nesac\n"
+    - main-branch-protection:
+        action: unlock
+        owner: rivajunior
+        when: always
+    - run:
+        name: Slack stand-in
+        when: always
+        command: 'echo "SLACK: Merges are allowed. Real lock state when sent: lock_branch=$(cat /tmp/fake-lock)"'
+workflows:
+  ok:
+    when:
+      equal:
+      - ok
+      - << pipeline.parameters.scenario >>
+    jobs:
+    - release:
+        name: release-ok
+        mode: ok
+  fail:
+    when:
+      equal:
+      - fail
+      - << pipeline.parameters.scenario >>
+    jobs:
+    - release:
+        name: release-fail
+        mode: fail
+  hang:
+    when:
+      equal:
+      - hang
+      - << pipeline.parameters.scenario >>
+    jobs:
+    - release:
+        name: release-hang
+        mode: hang
