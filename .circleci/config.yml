@@ -5,7 +5,7 @@ parameters:
     default: success
 commands:
   main-branch-protection:
-    description: "Lock or unlock GitHub main branch protection via the GitHub API. Used to temporarily disable branch protection for automated releases.\nRequired environment variables:\n  - GITHUB_TOKEN or GH_TOKEN: GitHub personal access token with repo permissions\n  - CIRCLE_PROJECT_REPONAME: (automatic) Repository name from CircleCI\n\nRequired GitHub token permissions:\n  - repo (Full control of private repositories)\n  - admin:org (if using organization-level branch protection)\n\nExample usage:\n  steps:\n    - main-branch-protection:\n        action: unlock\n        owner: loadsmart\n    - run:\n        name: Push release\n        command: git push origin main\n    - main-branch-protection:\n        action: lock\n        owner: loadsmart\n\nExample usage, lock while a release runs and always unlock afterwards:\n  steps:\n    - main-branch-protection:\n        action: lock\n        owner: loadsmart\n        unlock_on_job_end: true  # also on cancel and timeout\n    - run: ./release.sh\n    - main-branch-protection:\n        action: unlock\n        owner: loadsmart\n        when: always  # unlock before the steps that follow, on success and on failure\n"
+    description: "Lock or unlock GitHub main branch protection via the GitHub API. Used to temporarily disable branch protection for automated releases.\nRequired environment variables:\n  - GITHUB_TOKEN or GH_TOKEN: GitHub personal access token with repo permissions\n  - CIRCLE_PROJECT_REPONAME: (automatic) Repository name from CircleCI\n\nRequired GitHub token permissions:\n  - repo (Full control of private repositories)\n  - admin:org (if using organization-level branch protection)\n\nExample usage:\n  steps:\n    - main-branch-protection:\n        action: unlock\n        owner: loadsmart\n    - run:\n        name: Push release\n        command: git push origin main\n    - main-branch-protection:\n        action: lock\n        owner: loadsmart\n\nExample usage, lock while a release runs and always unlock afterwards:\n  steps:\n    - main-branch-protection:\n        action: lock\n        owner: loadsmart\n        unlock_on_job_end: true  # also on failure, cancel and timeout\n    - run: ./release.sh\n    - main-branch-protection:\n        action: unlock\n        owner: loadsmart\n"
     parameters:
       action:
         default: unlock
@@ -20,28 +20,12 @@ commands:
         type: string
       unlock_on_job_end:
         default: false
-        description: 'Only for action lock. Registers a teardown that unlocks the branch when the job ends, also when the job fails, is cancelled or reaches its timeout. `when: always` steps do not run in the last two cases, teardown does. The teardown does nothing when the branch was already unlocked by an unlock step of the same job, so keep that step: it is the one that unlocks before the steps that follow it (a Slack message, for example) on success and on failure.
+        description: 'Only for action lock. Registers a teardown that unlocks the branch when the job ends, also when the job fails, is cancelled or reaches its timeout. Steps that run `when: always` do not run on cancel and timeout, teardown does. The teardown does nothing when the branch was already unlocked by an unlock step of the same job, so keep that step: it unlocks before the steps that follow it on success.
 
           '
         type: boolean
-      when:
-        default: on_success
-        description: 'When the steps run. Use always to unlock after a failed step: the repository must already be checked out then, because checkout cannot run after a failure and is skipped.
-
-          '
-        enum:
-        - on_success
-        - always
-        - on_fail
-        type: enum
     steps:
-    - unless:
-        condition:
-          equal:
-          - always
-          - << parameters.when >>
-        steps:
-        - checkout
+    - checkout
     - run:
         command: 'sudo apt-get update
 
@@ -49,11 +33,9 @@ commands:
 
           '
         name: Install dependencies
-        when: << parameters.when >>
     - run:
         command: "if [ -z \"$GH_TOKEN\" ]; then\n  if [ -z \"$GITHUB_TOKEN\" ]; then\n    echo \"Please set the GH_TOKEN or GITHUB_TOKEN environment variable.\"\n    exit 1\n  fi\nfi\n"
         name: Check environment variables
-        when: << parameters.when >>
     - when:
         condition:
           and:
@@ -76,7 +58,6 @@ commands:
                   BP_ONLY_IF_LOCKED: 'true'
                   BP_OWNER: << parameters.owner >>
                 name: Unlock main branch protection if still locked
-            when: << parameters.when >>
     - unless:
         condition:
           and:
@@ -91,7 +72,6 @@ commands:
               BP_ACTION: << parameters.action >>
               BP_OWNER: << parameters.owner >>
             name: << parameters.action >> main branch protection
-            when: << parameters.when >>
   stub-github:
     steps:
     - run:
@@ -123,7 +103,6 @@ jobs:
     - main-branch-protection:
         action: unlock
         owner: rivajunior
-        when: always
     - run:
         name: Slack stand-in
         when: always
