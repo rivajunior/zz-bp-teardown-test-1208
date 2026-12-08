@@ -119,7 +119,7 @@ jobs:
         unlock_on_job_end: true
     - run:
         name: Release
-        command: "case \"<< parameters.mode >>\" in\n  ok) echo release ok ;;\n  fail) echo release failing; exit 1 ;;\n  hang) echo \"release running, lock=$(cat /tmp/fake-lock)\"; sleep 7200 ;;\nesac\n"
+        command: "case \"<< parameters.mode >>\" in\n  ok) echo release ok ;;\n  fail) echo release failing; exit 1 ;;\n  hang) echo \"release running, lock=$(cat /tmp/fake-lock)\"; for i in $(seq 1 130); do echo \"still running $i min at $(date +%T)\"; sleep 60; done ;;\n  silent) echo \"release silent, lock=$(cat /tmp/fake-lock)\"; sleep 7200 ;;\nesac\n"
     - main-branch-protection:
         action: unlock
         owner: rivajunior
@@ -156,3 +156,12 @@ workflows:
     - release:
         name: release-hang
         mode: hang
+  silent:
+    when:
+      equal:
+      - silent
+      - << pipeline.parameters.scenario >>
+    jobs:
+    - release:
+        name: release-silent
+        mode: silent
